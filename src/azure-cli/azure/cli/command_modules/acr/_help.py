@@ -179,11 +179,11 @@ helps['acr create'] = """
 type: command
 short-summary: Create an Azure Container Registry.
 long-summary: |
-  With --reservation, create the registry first, then associate it with an existing capacity reservation.
-  The reservation must be ready and in the same subscription, resource group and region.
-  If association fails or times out, the registry is preserved and the command reports the partial failure.
+  Use --reservation to attach capacity after registry creation succeeds. Supply a name in the registry's
+  resource group, or the full ARM ID of a reservation in the same subscription and home region.
+  If attachment fails, the registry remains. Retry with az acr update --reservation.
 examples:
-  - name: Create a registry and associate it with a ready Dogfood capacity reservation.
+  - name: Create a registry assigned to a capacity reservation.
     text: az acr create -n myregistry -g MyResourceGroup --sku Premium -l australiaeast --reservation MyReservation
   - name: Create a managed container registry with the Standard SKU.
     text: >
@@ -909,10 +909,6 @@ examples:
 helps['acr show'] = """
 type: command
 short-summary: Get the details of an Azure Container Registry.
-long-summary: |
-  In clouds named Dogfood or AzureDogfood, also look up the registry's capacity reservation within its resource group.
-  This requires permission to list reservations and their registry associations. If lookup fails, a warning is emitted
-  and the reservation field is omitted. A null reservation means the lookup succeeded and found no association.
 examples:
   - name: Get the login server for an Azure Container Registry.
     text: >
@@ -927,32 +923,29 @@ examples:
 
 helps['acr reservation'] = """
 type: group
-short-summary: Manage preview capacity reservations through the POC ARM API.
+short-summary: Manage Azure Container Registry capacity reservations.
 long-summary: |
-  Uses API version 2026-09-01-preview at the selected cloud's ARM endpoint. The POC is deployed in Dogfood.
-  Capacity reservations support named request-rate, egress and ingress tiers. Creation requires --stamp-id
-  and at least one tier. Results show named tiers rather than numeric reserved capacity; stamp details are excluded.
-  Reservation names must contain 1-63 letters, digits or hyphens and start with a letter or digit.
-  Ledger seeding is an operator prerequisite and is not supported by these commands.
-  The POC does not support migration of private-endpoint registries or replicas.
+  Uses API version 2027-01-01-preview at the selected cloud's ARM endpoint. Availability depends on feature
+  enrollment and region. Reservations support named request-rate, egress and ingress tiers.
+  Reservation names must contain 3-63 letters, digits or hyphens and start with a letter or digit.
 """
 
 helps['acr reservation create'] = """
 type: command
-short-summary: Reserve request-rate, egress or ingress capacity on an onboarded POC stamp.
+short-summary: Reserve request-rate, egress or ingress capacity in a region.
 long-summary: |
-  Specify at least one tier; omitted dimensions reserve zero. The POC minimum commitment defaults to five minutes.
-  Operations wait for completion unless --no-wait is supplied. Tier capacity mappings are fixed POC values.
+  Specify at least one tier. Omitted dimensions reserve no capacity. The service selects where to place
+  the reservation and reports its earliest deletion time. Use --no-wait to return before provisioning completes.
 examples:
   - name: Reserve request-rate and egress capacity.
-    text: az acr reservation create -n MyReservation -g MyResourceGroup -l australiaeast --stamp-id dfaue-1 --request-rate-tier R4 --egress-tier E4
+    text: az acr reservation create -n MyReservation -g MyResourceGroup -l australiaeast --request-rate-tier R4 --egress-tier E4
   - name: Reserve ingress capacity without waiting.
-    text: az acr reservation create -n MyIngressReservation -g MyResourceGroup -l australiaeast --stamp-id dfaue-1 --ingress-tier I2 --no-wait
+    text: az acr reservation create -n MyIngressReservation -g MyResourceGroup -l australiaeast --ingress-tier I2 --no-wait
 """
 
 helps['acr reservation show'] = """
 type: command
-short-summary: Show a capacity reservation without stamp internals.
+short-summary: Show the reserved tiers and provisioning state of a capacity reservation.
 examples:
   - name: Show a reservation.
     text: az acr reservation show -n MyReservation -g MyResourceGroup
@@ -974,14 +967,13 @@ helps['acr reservation update'] = """
 type: command
 short-summary: Resize a capacity reservation using named tiers.
 long-summary: |
-  Omitted dimensions retain their current capacity. Use None to remove a dimension; at least one dimension
-  must remain positive. Updates read current capacity before submitting all three amounts, so avoid concurrent
-  updates to the same reservation. The POC's provisioning state is trusted, including after a service-side rollback.
+  Specify at least one tier, even when updating tags. Omitted dimensions retain their current capacity.
+  This API does not support removing a dimension. Use --no-wait to return before resizing completes.
 examples:
   - name: Increase egress while keeping other dimensions unchanged.
     text: az acr reservation update -n MyReservation -g MyResourceGroup --egress-tier E8
-  - name: Remove ingress while retaining a request-rate reservation.
-    text: az acr reservation update -n MyReservation -g MyResourceGroup --request-rate-tier R4 --ingress-tier None
+  - name: Set the request-rate tier and update tags in the same request.
+    text: az acr reservation update -n MyReservation -g MyResourceGroup --request-rate-tier R4 --tags team=build
 """
 
 helps['acr reservation delete'] = """
@@ -998,37 +990,34 @@ helps['acr reservation associate'] = """
 type: command
 short-summary: Associate an existing registry with a capacity reservation.
 long-summary: |
-  The registry must be in the reservation's subscription and resource group. Waits until the association is Active,
-  displayed as Succeeded, unless --no-wait is supplied. Pending changes are displayed as Updating.
-  A timeout does not cancel the operation. The POC does not expose background migration failure details.
+  The registry must be in the reservation's subscription, but it can be in a different resource group.
+  Detach any existing reservation before switching. This command waits for the association and returns no output.
 examples:
-  - name: Associate and wait for completion.
-    text: az acr reservation associate -n MyReservation -g MyResourceGroup --registry-name myregistry
-  - name: Start association without waiting.
-    text: az acr reservation associate -n MyReservation -g MyResourceGroup --registry-name myregistry --no-wait
+  - name: Associate a registry by name.
+    text: az acr reservation associate -n MyReservation -g MyResourceGroup -r myregistry
+  - name: Associate a registry by its full ARM resource ID.
+    text: az acr reservation associate -n MyReservation -g MyResourceGroup --registry /subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/RegistryGroup/providers/Microsoft.ContainerRegistry/registries/myregistry
 """
 
 helps['acr reservation disassociate'] = """
 type: command
 short-summary: Remove a registry from a capacity reservation.
 long-summary: |
-  Waits until this registry's association disappears unless --no-wait is supplied.
-  A timeout does not cancel the operation or delete the registry.
+  The registry must be in the reservation's subscription, but it can be in a different resource group.
+  This command waits for removal and returns no output. It does not delete the registry.
 examples:
-  - name: Disassociate and wait for completion.
-    text: az acr reservation disassociate -n MyReservation -g MyResourceGroup --registry-name myregistry
-  - name: Start disassociation without waiting.
-    text: az acr reservation disassociate -n MyReservation -g MyResourceGroup --registry-name myregistry --no-wait
+  - name: Disassociate a registry from its capacity reservation.
+    text: az acr reservation disassociate -n MyReservation -g MyResourceGroup --registry myregistry
 """
 
-helps['acr reservation list-registries'] = """
+helps['acr reservation list-associations'] = """
 type: command
-short-summary: List registry associations with customer-facing states.
+short-summary: List registry associations for a capacity reservation.
 examples:
-  - name: List associated registries.
-    text: az acr reservation list-registries -n MyReservation -g MyResourceGroup
-  - name: List registry names only.
-    text: az acr reservation list-registries -n MyReservation -g MyResourceGroup --query "[].registryId" -o tsv
+  - name: List registry associations and their provisioning states.
+    text: az acr reservation list-associations -n MyReservation -g MyResourceGroup
+  - name: List registry resource IDs only.
+    text: az acr reservation list-associations -n MyReservation -g MyResourceGroup --query "[].properties.registryId" -o tsv
 """
 
 helps['acr reservation wait'] = """
@@ -1642,7 +1631,15 @@ examples:
 helps['acr update'] = """
 type: command
 short-summary: Update an Azure Container Registry.
+long-summary: |
+  Registry changes complete before the association request and are not rolled back if it fails.
+  To switch reservations, first use --disassociate-reservation, then run update again with --reservation.
+  Detaching searches reservations in the subscription and fails if no matching association is visible.
 examples:
+  - name: Attach a registry to a reservation in another resource group.
+    text: az acr update -n myregistry -g MyResourceGroup --reservation /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/CapacityGroup/providers/Microsoft.ContainerRegistry/capacityReservations/MyReservation
+  - name: Detach the reservation. Omitting both reservation arguments leaves the assignment unchanged.
+    text: az acr update -n myregistry --disassociate-reservation
   - name: Update tags for an Azure Container Registry.
     text: >
         az acr update -n myregistry --tags key1=value1 key2=value2

@@ -198,7 +198,7 @@ def _output_format(result, format_group):
 
 
 def _registry_format_group(item):
-    result = OrderedDict([
+    return OrderedDict([
         ('NAME', _get_value(item, 'name')),
         ('RESOURCE GROUP', _get_value(item, 'resourceGroup')),
         ('LOCATION', _get_value(item, 'location')),
@@ -207,9 +207,6 @@ def _registry_format_group(item):
         ('CREATION DATE', _format_datetime(_get_value(item, 'creationDate'))),
         ('ADMIN ENABLED', _get_value(item, 'adminUserEnabled'))
     ])
-    if 'reservation' in item:
-        result['RESERVATION'] = (item['reservation'] or {}).get('name', '')
-    return result
 
 
 def _usage_format_group(item):

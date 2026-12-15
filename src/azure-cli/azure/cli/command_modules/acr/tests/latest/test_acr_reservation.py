@@ -14,10 +14,14 @@ from unittest import mock
 from requests import Response
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
+from azure.mgmt.containerregistry import models
+
 from azure.cli.core.azclierror import (
-    AzureConnectionError, AzureResponseError, HTTPError, InvalidArgumentValueError,
-    RequiredArgumentMissingError, ResourceNotFoundError,
+    AzureConnectionError, AzureResponseError, CLIError, HTTPError, InvalidArgumentValueError,
+    MutuallyExclusiveArgumentError, RequiredArgumentMissingError, ResourceNotFoundError,
 )
+from azure.cli.core.commands import LongRunningOperation
+from azure.cli.command_modules.acr import _client_factory
 from azure.cli.command_modules.acr import reservation as api
 from azure.cli.command_modules.acr import custom
 from azure.cli.command_modules.acr._format import registry_output_format, reservation_output_format
@@ -27,10 +31,15 @@ SUBSCRIPTION = '00000000-0000-0000-0000-000000000001'
 RESOURCE_GROUP = 'test-group'
 RESERVATION = 'test-reservation'
 REGISTRY = 'testregistry'
+REGISTRY_ID = (f'/subscriptions/{SUBSCRIPTION}/resourceGroups/registry-group/'
+               f'providers/Microsoft.ContainerRegistry/registries/{REGISTRY}')
 ENDPOINT = 'https://api-dogfood.example.test'
+SUBSCRIPTION_PATH = f'/subscriptions/{SUBSCRIPTION}/providers/Microsoft.ContainerRegistry/capacityReservations'
 BASE_PATH = (f'/subscriptions/{SUBSCRIPTION}/resourceGroups/{RESOURCE_GROUP}/'
              f'providers/Microsoft.ContainerRegistry/capacityReservations')
 RESOURCE_PATH = BASE_PATH + '/' + RESERVATION
+ASSOCIATIONS_PATH = RESOURCE_PATH + '/associations'
+ASSOCIATION_PATH = ASSOCIATIONS_PATH + '/' + REGISTRY
 RESOURCE_URL = ENDPOINT + RESOURCE_PATH + '?api-version=' + api.API_VERSION
 MONITOR_URL = ENDPOINT + RESOURCE_PATH + '/operationStatuses/default?api-version=' + api.API_VERSION
 
@@ -49,7 +58,7 @@ def resource(state='Succeeded'):
         'id': RESOURCE_PATH, 'name': RESERVATION,
         'type': 'Microsoft.ContainerRegistry/capacityReservations', 'location': 'australiaeast',
         'properties': {
-            'stampId': 'internal-stamp', 'tierCatalogVersion': 'internal-catalog',
+            'stampId': 'internal-stamp', 'tierCatalogVersion': 'poc-tiers-v2',
             'registryPool': {'vmssResourceId': '/internal/vmss'},
             'requestRateTier': 'R4', 'egressTier': 'E4', 'ingressTier': 'I2',
             'reservedRequestRate': 4, 'reservedEgressGbps': 64, 'reservedIngressGbps': 1,
@@ -58,8 +67,33 @@ def resource(state='Succeeded'):
     }
 
 
-def association(state='Active', name=REGISTRY):
-    return {'registryId': name, 'associationState': state, 'associatedAt': '2026-10-01T00:00:00Z'}
+def association(state='Succeeded', reservation_path=RESOURCE_PATH, registry_id=REGISTRY_ID):
+    return {
+        'id': reservation_path + '/associations/' + REGISTRY,
+        'name': REGISTRY,
+        'type': 'Microsoft.ContainerRegistry/capacityReservations/associations',
+        'properties': {
+            'registryId': registry_id,
+            'provisioningState': state,
+            'timestamp': '2026-10-01T00:00:00Z',
+        },
+    }
+
+
+def http_error(status):
+    return HTTPError('HTTP failure', response({'error': {'message': 'Request failed.'}}, status))
+
+
+def request_targets(calls):
+    return [call.args[1:3] for call in calls]
+
+
+def versioned_path(path):
+    return path + '?api-version=' + api.API_VERSION
+
+
+def arm_target(method, path):
+    return method, ENDPOINT + versioned_path(path)
 
 
 class ReservationTests(unittest.TestCase):
@@ -76,103 +110,64 @@ class ReservationTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def test_acr_reservation_create_all_tier_mappings(self):
-        for argument, field, mapping in (
-                ('request_rate_tier', 'requestRateRus', api.REQUEST_RATE_TIERS),
-                ('egress_tier', 'egressGbps', api.EGRESS_TIERS),
-                ('ingress_tier', 'ingressGbps', api.INGRESS_TIERS)):
-            for tier, capacity in mapping.items():
-                with self.subTest(tier=tier):
-                    self.http.return_value = response(resource(), 201)
-                    result = api.acr_reservation_create(
-                        self.cmd, RESERVATION, RESOURCE_GROUP, 'internal-stamp', 'australiaeast',
-                        **{argument: tier})
-                    call = self.http.call_args
-                    self.assertEqual(call.args, (self.cmd.cli_ctx, 'PUT', RESOURCE_URL))
-                    body = json.loads(call.kwargs['body'])
-                    self.assertEqual(body['properties'][field], capacity)
-                    self.assertEqual(body['properties']['stampId'], 'internal-stamp')
-                    self.assertEqual(sum(body['properties'][key] > 0 for key in
-                                         ('requestRateRus', 'egressGbps', 'ingressGbps')), 1)
-                    self.assertNotIn('internal', json.dumps(result))
+    def test_acr_reservation_create_sends_only_selected_tier_labels(self):
+        self.http.return_value = response(resource(), 201)
+        result = api.acr_reservation_create(
+            self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast', request_rate_tier='R4', ingress_tier='I2',
+            tags={'team': 'build'})
+        call = self.http.call_args
+        self.assertEqual(call.args, (self.cmd.cli_ctx, 'PUT', RESOURCE_URL))
+        self.assertEqual(json.loads(call.kwargs['body']), {
+            'location': 'australiaeast', 'properties': {'requestRateTier': 'R4', 'ingressTier': 'I2'},
+            'tags': {'team': 'build'},
+        })
+        self.assertNotIn('internal', json.dumps(result))
         self.sleep.assert_not_called()
 
     def test_acr_reservation_create_requires_specified_tier(self):
-        for arguments in ({}, {'request_rate_tier': 'None'}, {'egress_tier': '64'},
-                          {'request_rate_tier': 'R3'}):
+        with self.assertRaises(RequiredArgumentMissingError):
+            api.acr_reservation_create(self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast')
+        for arguments in ({'request_rate_tier': 'None'}, {'egress_tier': '64'}, {'request_rate_tier': 'R3'}):
             with self.subTest(arguments=arguments):
                 with self.assertRaises(InvalidArgumentValueError):
                     api.acr_reservation_create(
-                        self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast', **arguments)
+                        self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast', **arguments)
         self.http.assert_not_called()
 
-    def test_acr_reservation_create_validates_name_stamp_and_timeout(self):
-        for name, stamp, timeout in (('a/b', 'stamp', 30), ('', 'stamp', 30),
-                                     (RESERVATION, ' ', 30), (RESERVATION, 'stamp', 0)):
-            with self.subTest(name=name, stamp=stamp, timeout=timeout):
-                with self.assertRaises(InvalidArgumentValueError):
-                    api.acr_reservation_create(
-                        self.cmd, name, RESOURCE_GROUP, stamp, 'australiaeast',
-                        request_rate_tier='R1', timeout=timeout)
+    def test_acr_reservation_create_validates_timeout(self):
+        with self.assertRaisesRegex(InvalidArgumentValueError, '--timeout'):
+            api.acr_reservation_create(
+                self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast', request_rate_tier='R1', timeout=0)
         self.http.assert_not_called()
 
     def test_acr_reservation_name_length_boundaries(self):
-        for name in ('a', '1', 'ab', 'a-b', 'a' * 63):
+        for name in ('123', 'a-b', 'a' * 63):
             with self.subTest(name=name):
                 self.assertEqual(api._resource_path(self.cmd, name, RESOURCE_GROUP), BASE_PATH + '/' + name)
-        for name in ('', 'a' * 64, '-a', 'a/b', 'a_b', 'a b'):
+        for name in ('', 'a', 'ab', 'a' * 64, '-ab', 'a/b', 'a_b', 'a b'):
             with self.subTest(name=name):
-                with self.assertRaisesRegex(InvalidArgumentValueError, '1-63'):
+                with self.assertRaisesRegex(InvalidArgumentValueError, '3-63'):
                     api._resource_path(self.cmd, name, RESOURCE_GROUP)
         self.http.assert_not_called()
 
-    def test_acr_reservation_update_preserves_omitted_amounts(self):
-        self.http.side_effect = [response(resource()), response(resource())]
-        api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, egress_tier='E8')
-        self.assertEqual(self.http.call_args.args[1], 'PATCH')
-        body = json.loads(self.http.call_args.kwargs['body'])
-        self.assertEqual(body['properties'], {
-            'requestRateRus': 4, 'requestRateTier': 'R4',
-            'egressGbps': 128, 'egressTier': 'E8',
-            'ingressGbps': 1, 'ingressTier': 'I2',
+    def test_acr_reservation_update_omits_unspecified_tiers_without_get(self):
+        updated = resource()
+        updated['properties']['egressTier'] = 'E8'
+        self.http.return_value = response(updated)
+        result = api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, egress_tier='E8', tags={})
+        self.http.assert_called_once()
+        self.assertEqual(self.http.call_args.args[1:3], ('PATCH', RESOURCE_URL))
+        self.assertEqual(json.loads(self.http.call_args.kwargs['body']), {
+            'properties': {'egressTier': 'E8'}, 'tags': {},
         })
+        self.assertEqual(result['properties']['requestRateTier'], 'R4')
 
-    def test_acr_reservation_update_none_removes_dimension_and_label(self):
-        self.http.side_effect = [response(resource()), response(resource())]
-        api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, ingress_tier='None')
-        properties = json.loads(self.http.call_args.kwargs['body'])['properties']
-        self.assertEqual(properties['ingressGbps'], 0)
-        self.assertEqual(properties['ingressTier'], 'None')
-        self.assertEqual(properties['egressGbps'], 64)
-
-    def test_acr_reservation_update_rejects_all_zero(self):
-        self.http.return_value = response(resource())
-        with self.assertRaisesRegex(InvalidArgumentValueError, 'must have a specified tier'):
-            api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP,
-                                       request_rate_tier='None', egress_tier='None', ingress_tier='None')
-        self.assertEqual(self.http.call_count, 1)
-
-    def test_acr_reservation_update_requires_change(self):
+    def test_acr_reservation_update_rejects_tags_only_or_removing_a_tier(self):
         with self.assertRaises(RequiredArgumentMissingError):
-            api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP)
+            api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, tags={'team': 'build'})
+        with self.assertRaises(InvalidArgumentValueError):
+            api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, ingress_tier='None')
         self.http.assert_not_called()
-
-    def test_acr_reservation_update_rejects_missing_current_amounts(self):
-        invalid = resource()
-        del invalid['properties']['reservedIngressGbps']
-        self.http.return_value = response(invalid)
-        with self.assertRaises(AzureResponseError):
-            api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, egress_tier='E8')
-        self.assertEqual(self.http.call_count, 1)
-
-    def test_acr_reservation_update_tags_only_preserves_all_dimensions(self):
-        self.http.side_effect = [response(resource()), response(resource())]
-        api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, tags={})
-        body = json.loads(self.http.call_args.kwargs['body'])
-        self.assertEqual(body['tags'], {})
-        self.assertEqual(body['properties']['requestRateRus'], 4)
-        self.assertEqual(body['properties']['egressGbps'], 64)
-        self.assertEqual(body['properties']['ingressGbps'], 1)
 
     def test_acr_reservation_create_polls_202_and_honours_retry_after(self):
         self.http.side_effect = [
@@ -182,7 +177,7 @@ class ReservationTests(unittest.TestCase):
             response(resource()),
         ]
         result = api.acr_reservation_create(
-            self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast', request_rate_tier='R4')
+            self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast', request_rate_tier='R4')
         self.assertEqual(result['properties']['provisioningState'], 'Succeeded')
         self.assertEqual([call.args[2] for call in self.http.call_args_list],
                          [RESOURCE_URL, MONITOR_URL, MONITOR_URL, RESOURCE_URL])
@@ -192,7 +187,7 @@ class ReservationTests(unittest.TestCase):
         self.http.return_value = response(resource('Provisioning'), 202,
                                           {'Azure-AsyncOperation': MONITOR_URL})
         result = api.acr_reservation_create(
-            self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast',
+            self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast',
             egress_tier='E1', no_wait=True)
         self.assertEqual(result['properties']['provisioningState'], 'Provisioning')
         self.assertNotIn('stampId', result['properties'])
@@ -205,12 +200,12 @@ class ReservationTests(unittest.TestCase):
                 self.http.reset_mock()
                 self.sleep.reset_mock()
                 self.http.side_effect = [
-                    response(status=202, headers={'Azure-AsyncOperation': MONITOR_URL}),
+                    response(status=202, headers={'Location': MONITOR_URL}),
                     response({'status': 'Succeeded'}),
                     response(resource()),
                 ]
                 result = api.acr_reservation_create(
-                    self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast',
+                    self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast',
                     request_rate_tier='R1', no_wait=no_wait)
                 if no_wait:
                     self.assertIsNone(result)
@@ -224,7 +219,7 @@ class ReservationTests(unittest.TestCase):
     def test_acr_reservation_polls_resource_without_monitor(self):
         self.http.side_effect = [response(resource('Provisioning'), 202), response(resource())]
         api.acr_reservation_create(
-            self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast', ingress_tier='I1')
+            self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast', ingress_tier='I1')
         self.assertEqual(self.http.call_count, 2)
 
     def test_acr_reservation_failed_lro_reports_error(self):
@@ -234,7 +229,7 @@ class ReservationTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(AzureResponseError, 'Requested capacity is unavailable'):
             api.acr_reservation_create(
-                self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast', egress_tier='E4')
+                self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast', egress_tier='E4')
 
     def test_acr_reservation_terminal_resource_failure_after_successful_monitor(self):
         for state in ('Failed', 'Canceled', 'Cancelled'):
@@ -246,26 +241,25 @@ class ReservationTests(unittest.TestCase):
                 ]
                 with self.assertRaisesRegex(AzureResponseError, state.lower()):
                     api.acr_reservation_create(
-                        self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast',
+                        self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast',
                         request_rate_tier='R1')
 
-    def test_acr_reservation_update_trusts_succeeded_after_rollback(self):
+    def test_acr_reservation_update_reports_rollback_after_succeeded_monitor(self):
         rolled_back = resource()
         rolled_back['properties']['statusReason'] = 'Resize scale-out failed; reverted to the previous size.'
         self.http.side_effect = [
-            response(resource()), response(resource('Updating'), 202, {'Azure-AsyncOperation': MONITOR_URL}),
+            response(resource('Updating'), 202, {'Azure-AsyncOperation': MONITOR_URL}),
             response({'status': 'Succeeded'}), response(rolled_back),
         ]
-        result = api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, egress_tier='E8')
-        self.assertEqual(result['properties']['provisioningState'], 'Succeeded')
-        self.assertEqual(result['properties']['egressTier'], 'E4')
+        with self.assertRaisesRegex(AzureResponseError, 'without applying all requested tiers'):
+            api.acr_reservation_update(self.cmd, RESERVATION, RESOURCE_GROUP, egress_tier='E8')
 
     def test_acr_reservation_poll_timeout(self):
         self._patch('time.monotonic', side_effect=[0, 0, 1])
         self.http.return_value = response(resource('Provisioning'), 202)
         with self.assertRaisesRegex(AzureResponseError, 'Timed out'):
             api.acr_reservation_create(
-                self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast',
+                self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast',
                 request_rate_tier='R1', timeout=1)
         self.assertEqual(self.http.call_count, 1)
 
@@ -274,7 +268,7 @@ class ReservationTests(unittest.TestCase):
             resource('Provisioning'), 202, {'Azure-AsyncOperation': 'https://untrusted.example.test/status'})
         with self.assertRaisesRegex(AzureResponseError, 'outside the selected ARM endpoint'):
             api.acr_reservation_create(
-                self.cmd, RESERVATION, RESOURCE_GROUP, 'stamp', 'australiaeast', request_rate_tier='R1')
+                self.cmd, RESERVATION, RESOURCE_GROUP, 'australiaeast', request_rate_tier='R1')
         self.assertEqual(self.http.call_count, 1)
 
     def test_acr_reservation_list_scopes_and_pagination(self):
@@ -322,6 +316,7 @@ class ReservationTests(unittest.TestCase):
         result = api._public_reservation(item)
         self.assertEqual(result['properties'], {
             'requestRateTier': 'R4', 'egressTier': 'E4', 'ingressTier': 'I2',
+            'tierCatalogVersion': 'poc-tiers-v2',
             'provisioningState': 'Succeeded', 'earliestDeletableAt': '2026-10-01T00:05:00Z',
         })
         self.assertEqual(item, original)
@@ -331,19 +326,10 @@ class ReservationTests(unittest.TestCase):
         self.assertIsNone(api.acr_reservation_delete(self.cmd, RESERVATION, RESOURCE_GROUP))
         self.assertEqual(self.http.call_args.args[1:3], ('DELETE', RESOURCE_URL))
 
-    def test_acr_reservation_delete_polls_202_until_not_found(self):
-        self.http.side_effect = [
-            response(status=202, headers={'Retry-After': '1'}),
-            response(resource('Deleting')),
-            HTTPError('Not found', response('Reservation not found.', 404)),
-        ]
-        self.assertIsNone(api.acr_reservation_delete(self.cmd, RESERVATION, RESOURCE_GROUP))
-        self.assertEqual(self.http.call_count, 3)
-        self.assertEqual(self.sleep.call_args_list, [mock.call(1), mock.call(api.POLL_INTERVAL)])
-
-    def test_acr_reservation_delete_no_wait(self):
+    def test_acr_reservation_delete_rejects_unexpected_202_without_polling(self):
         self.http.return_value = response(status=202)
-        self.assertIsNone(api.acr_reservation_delete(self.cmd, RESERVATION, RESOURCE_GROUP, no_wait=True))
+        with self.assertRaisesRegex(AzureResponseError, 'HTTP 202'):
+            api.acr_reservation_delete(self.cmd, RESERVATION, RESOURCE_GROUP)
         self.assertEqual(self.http.call_count, 1)
         self.sleep.assert_not_called()
 
@@ -361,60 +347,86 @@ class ReservationTests(unittest.TestCase):
         with self.assertRaisesRegex(AzureConnectionError, 'Check connectivity'):
             api.acr_reservation_show(self.cmd, RESERVATION, RESOURCE_GROUP)
 
-    def test_acr_reservation_associate_waits_for_active(self):
-        self.http.side_effect = [
-            response(status=204), response({'value': [association('Migrating')]}),
-            response({'value': [association()]}),
-        ]
-        result = api.acr_reservation_associate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY)
-        self.assertEqual(result['associationState'], 'Succeeded')
-        self.assertEqual(json.loads(self.http.call_args_list[0].kwargs['body']), {'registryName': REGISTRY})
-        self.assertEqual(self.http.call_args_list[1].args[1], 'POST')
-        self.sleep.assert_called_once_with(api.POLL_INTERVAL)
-
-    def test_acr_reservation_disassociate_waits_for_target_only(self):
-        self.http.side_effect = [
-            response(status=204), response({'value': [association('Removing'), association(name='another')]}),
-            response({'value': [association(name='another')]}),
-        ]
-        self.assertIsNone(api.acr_reservation_disassociate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY))
-        self.sleep.assert_called_once()
-
-    def test_acr_reservation_association_no_wait(self):
-        for handler in (api.acr_reservation_associate, api.acr_reservation_disassociate):
-            with self.subTest(handler=handler.__name__):
+    def test_acr_reservation_associate_puts_child_with_full_cross_group_registry_id(self):
+        for status in (200, 201):
+            with self.subTest(status=status):
                 self.http.reset_mock()
-                self.http.return_value = response(status=204)
-                self.assertIsNone(handler(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY, no_wait=True))
-                self.assertEqual(self.http.call_count, 1)
+                self.http.return_value = response(association(), status)
+                self.assertIsNone(api.acr_reservation_associate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY_ID))
+                self.assertEqual(request_targets(self.http.call_args_list), [arm_target('PUT', ASSOCIATION_PATH)])
+                self.assertEqual(json.loads(self.http.call_args.kwargs['body']),
+                                 {'properties': {'registryId': REGISTRY_ID}})
         self.sleep.assert_not_called()
 
-    def test_acr_reservation_association_timeout_does_not_report_success(self):
-        self._patch('time.monotonic', side_effect=[0, 0, 1])
-        self.http.side_effect = [response(status=204), response({'value': [association('Migrating')]})]
-        with self.assertRaisesRegex(AzureResponseError, 'may still be running'):
-            api.acr_reservation_associate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY, timeout=1)
-
-    def test_acr_reservation_duplicate_associations_do_not_report_success(self):
+    def test_acr_reservation_associate_polls_child_until_succeeded(self):
         self.http.side_effect = [
-            response(status=204),
-            response({'value': [association(), association(name=REGISTRY.upper())]}),
+            response(association('Provisioning'), 201),
+            response(association('Provisioning')),
+            response(association()),
         ]
-        with self.assertRaisesRegex(AzureResponseError, 'multiple associations'):
-            api.acr_reservation_associate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY)
-        self.sleep.assert_not_called()
+        self.assertIsNone(api.acr_reservation_associate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY_ID))
+        self.assertEqual(request_targets(self.http.call_args_list),
+                         [arm_target('PUT', ASSOCIATION_PATH), arm_target('GET', ASSOCIATION_PATH),
+                          arm_target('GET', ASSOCIATION_PATH)])
 
-    def test_acr_reservation_association_state_mapping(self):
-        states = ['Migrating', 'Removing', 'Active', 'Unexpected']
-        self.http.return_value = response({'value': [association(state) for state in states]})
-        result = api.acr_reservation_list_registries(self.cmd, RESERVATION, RESOURCE_GROUP)
-        self.assertEqual([item['associationState'] for item in result],
-                         ['Updating', 'Updating', 'Succeeded', 'Unexpected'])
+    def test_acr_reservation_disassociate_reads_child_before_deleting_and_polls_accepted_delete(self):
+        for status in (204, 202):
+            with self.subTest(status=status):
+                self.http.reset_mock()
+                self.sleep.reset_mock()
+                self.http.side_effect = [response(association()), response(status=status)]
+                expected = [arm_target('GET', ASSOCIATION_PATH), arm_target('DELETE', ASSOCIATION_PATH)]
+                if status == 202:
+                    self.http.side_effect = [
+                        response(association()), response(status=202),
+                        response(association('Deleting')), http_error(404),
+                    ]
+                    expected += [arm_target('GET', ASSOCIATION_PATH)] * 2
+                self.assertIsNone(api.acr_reservation_disassociate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY_ID))
+                self.assertEqual(request_targets(self.http.call_args_list), expected)
+                if status == 204:
+                    self.sleep.assert_not_called()
+
+    def test_acr_reservation_disassociate_is_idempotent_when_child_is_absent(self):
+        self.http.side_effect = http_error(404)
+        self.assertIsNone(api.acr_reservation_disassociate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY_ID))
+        self.assertEqual(request_targets(self.http.call_args_list), [arm_target('GET', ASSOCIATION_PATH)])
+
+    def test_acr_reservation_disassociate_does_not_delete_child_for_another_registry_id(self):
+        other_registry_id = REGISTRY_ID.replace('/registry-group/', '/other-registry-group/')
+        self.http.return_value = response(association(registry_id=other_registry_id))
+        with self.assertRaises(CLIError):
+            api.acr_reservation_disassociate(self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY_ID)
+        self.assertEqual(request_targets(self.http.call_args_list), [arm_target('GET', ASSOCIATION_PATH)])
+
+    def test_acr_reservation_association_rejects_invalid_or_cross_subscription_registry_ids(self):
+        for invalid_id in ('bad-name', REGISTRY_ID + '/replications/eastus',
+                           REGISTRY_ID.replace('/registries/', '/capacityReservations/'),
+                           REGISTRY_ID.replace('registry-group', 'registry%2dgroup')):
+            with self.subTest(invalid_id=invalid_id):
+                with self.assertRaisesRegex(InvalidArgumentValueError, 'full ARM resource ID'):
+                    api.acr_reservation_associate(self.cmd, RESERVATION, RESOURCE_GROUP, invalid_id)
+        with self.assertRaisesRegex(InvalidArgumentValueError, 'same subscription'):
+            api.acr_reservation_disassociate(
+                self.cmd, RESERVATION, RESOURCE_GROUP, REGISTRY_ID.replace(SUBSCRIPTION, '1' * 8 + SUBSCRIPTION[8:]))
+        self.http.assert_not_called()
+
+    def test_acr_reservation_list_associations_preserves_public_arm_shape_and_sanitizes(self):
+        public = [association('Provisioning'), association()]
+        items = copy.deepcopy(public)
+        items[0]['internalStamp'] = 'private'
+        items[0]['properties']['ledgerKey'] = 'private'
+        self.http.return_value = response({'value': items})
+        result = api.acr_reservation_list_associations(self.cmd, RESERVATION, RESOURCE_GROUP)
+        self.assertEqual(request_targets(self.http.call_args_list), [arm_target('GET', ASSOCIATIONS_PATH)])
+        self.assertEqual(result, public)
 
     def test_acr_reservation_invalid_association_cannot_mean_unassociated(self):
-        self.http.return_value = response({'value': [{'associationState': 'Active'}]})
-        with self.assertRaisesRegex(AzureResponseError, 'invalid registry association'):
-            api.acr_reservation_list_registries(self.cmd, RESERVATION, RESOURCE_GROUP)
+        invalid = association()
+        del invalid['properties']['registryId']
+        self.http.return_value = response({'value': [invalid]})
+        with self.assertRaises(AzureResponseError):
+            api.acr_reservation_list_associations(self.cmd, RESERVATION, RESOURCE_GROUP)
 
     def test_acr_reservation_invalid_identity_is_reported(self):
         invalid = resource()
@@ -423,73 +435,11 @@ class ReservationTests(unittest.TestCase):
         with self.assertRaisesRegex(AzureResponseError, 'identity or location'):
             api.acr_reservation_show(self.cmd, RESERVATION, RESOURCE_GROUP)
 
-    def test_acr_registry_reservation_lookup_is_rg_scoped(self):
-        other = resource()
-        other['name'] = 'other-reservation'
-        self.http.side_effect = [
-            response({'value': [other, resource()]}),
-            response({'value': [association(name='differentregistry')]}),
-            response({'value': [association('Migrating', REGISTRY.upper())]}),
-        ]
-        registry = {'name': REGISTRY, 'loginServer': REGISTRY + '.azurecr.io'}
-        original = copy.deepcopy(registry)
-        result = api.enrich_registry_reservation(self.cmd, registry, RESOURCE_GROUP, REGISTRY)
-        self.assertEqual(result['reservation']['name'], RESERVATION)
-        self.assertEqual(result['reservation']['associationState'], 'Updating')
-        self.assertEqual(registry, original)
-        self.assertEqual(self.http.call_count, 3)
-        self.assertTrue(all('/resourceGroups/' + RESOURCE_GROUP in call.args[2]
-                            for call in self.http.call_args_list))
-
-    def test_acr_registry_reservation_lookup_distinguishes_none_from_failure(self):
-        registry = {'name': REGISTRY}
-        self.http.return_value = response({'value': []})
-        self.assertIsNone(api.enrich_registry_reservation(
-            self.cmd, registry, RESOURCE_GROUP, REGISTRY)['reservation'])
-        self.http.side_effect = HTTPError('Forbidden', response('Not allowed', 403))
-        with mock.patch.object(api.logger, 'warning') as warning:
-            result = api.enrich_registry_reservation(self.cmd, registry, RESOURCE_GROUP, REGISTRY)
-        self.assertIs(result, registry)
-        self.assertNotIn('reservation', result)
-        warning.assert_called_once()
-
-    def test_acr_registry_show_public_cloud_is_unchanged(self):
-        self.cmd.cli_ctx.cloud.name = 'AzureCloud'
-        registry = object()
-        self.assertIs(api.enrich_registry_reservation(self.cmd, registry, RESOURCE_GROUP, REGISTRY), registry)
-        self.http.assert_not_called()
-
-    def test_acr_registry_create_validates_reservation_before_side_effects(self):
-        for state, location in (('Updating', 'australiaeast'), ('Succeeded', 'eastus')):
-            with self.subTest(state=state, location=location):
-                self.http.return_value = response(resource(state))
-                with self.assertRaises(InvalidArgumentValueError):
-                    api.prepare_registry_reservation(self.cmd, RESERVATION, RESOURCE_GROUP, location, 30)
-
-    def test_acr_registry_create_association_partial_failure_keeps_registry(self):
-        self.http.side_effect = HTTPError('Conflict', response('Reservation is not ready.', 409))
-        registry = {'name': REGISTRY}
-        with self.assertRaisesRegex(AzureResponseError, 'registry has not been deleted') as error:
-            api.associate_created_registry(self.cmd, registry, resource(), RESOURCE_GROUP, REGISTRY, 30)
-        self.assertIn('az acr reservation associate', str(error.exception.recommendations))
-        self.assertEqual(self.http.call_count, 1)
-        self.assertEqual(self.http.call_args.args[1], 'POST')
-
-    def test_acr_registry_create_association_returns_enriched_registry(self):
-        self.http.side_effect = [response(status=204), response({'value': [association()]})]
-        registry = {'name': REGISTRY}
-        result = api.associate_created_registry(
-            self.cmd, registry, resource(), RESOURCE_GROUP, REGISTRY, 30)
-        self.assertEqual(result['reservation'], {
-            'id': RESOURCE_PATH, 'name': RESERVATION, 'associationState': 'Succeeded',
-        })
-
     def test_acr_reservation_table_output_has_no_internals(self):
         formatted = reservation_output_format(resource())
         self.assertNotIn('stamp', json.dumps(formatted).lower())
         self.assertIn('R4', json.dumps(formatted))
-        registry = {'name': REGISTRY, 'reservation': {'name': RESERVATION}}
-        self.assertIn(RESERVATION, json.dumps(registry_output_format(registry)))
+        self.assertNotIn('RESERVATION', registry_output_format({'name': REGISTRY}))
 
     def test_acr_reservation_table_unset_tiers_display_none(self):
         fields = (
@@ -519,45 +469,161 @@ class RegistryIntegrationTests(unittest.TestCase):
 
     def setUp(self):
         self.cmd = mock.MagicMock()
+        self.cmd.cli_ctx.cloud.profile = 'latest'
+        self.cmd.cli_ctx.cloud.endpoints.resource_manager = ENDPOINT
         self.client = mock.MagicMock()
-        self.cmd.get_models.return_value = (mock.Mock(), mock.Mock(), mock.Mock())
-        patcher = mock.patch.object(custom, 'get_managed_sku', return_value=['Premium'])
-        patcher.start()
+        self.registry_id = REGISTRY_ID.replace('/registry-group/', f'/{RESOURCE_GROUP}/')
+        self.registry = models.Registry(id=self.registry_id, name=REGISTRY, sku=models.Sku(name='Premium'))
+        self.client.get.return_value = self.registry
+        self.client.list.return_value = [self.registry]
+        self.client.list_by_resource_group.return_value = [self.registry]
+        self.client.begin_create.return_value.result.return_value = self.registry
+        self.client.begin_update.return_value.result.return_value = self.registry
+        self.cmd.get_models.side_effect = lambda *names: (
+            tuple(getattr(models, n) for n in names) if len(names) > 1 else getattr(models, names[0]))
+        self._patch(custom, 'get_managed_sku', return_value=['Premium'])
+        self._patch(api, 'get_subscription_id', return_value=SUBSCRIPTION)
+        self.http = self._patch(api, 'send_raw_request')
+        self.wait = self._patch(
+            LongRunningOperation, '__call__', autospec=True, side_effect=lambda _, poller: poller.result())
+
+    def _patch(self, target, name, **kwargs):
+        patcher = mock.patch.object(target, name, **kwargs)
         self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def _create(self, **kwargs):
+        return custom.acr_create(self.cmd, self.client, REGISTRY, RESOURCE_GROUP, 'Premium',
+                                 location='eastus', **kwargs)
+
+    def _update(self, parameters=None, **kwargs):
+        if parameters is None:
+            parameters = models.RegistryUpdateParameters()
+        return custom.acr_update_set(self.cmd, self.client, REGISTRY, RESOURCE_GROUP, parameters, **kwargs)
 
     def test_acr_create_without_reservation_preserves_poller(self):
-        result = custom.acr_create(self.cmd, self.client, REGISTRY, RESOURCE_GROUP, 'Premium')
-        self.assertIs(result, self.client.begin_create.return_value)
+        self.assertIs(self._create(), self.client.begin_create.return_value)
+        self.wait.assert_not_called()
+        self.http.assert_not_called()
 
-    @mock.patch.object(api, 'prepare_registry_reservation')
-    def test_acr_create_invalid_reservation_does_not_create(self, prepare):
-        prepare.side_effect = InvalidArgumentValueError('Reservation is not ready.')
-        with self.assertRaises(InvalidArgumentValueError):
-            custom.acr_create(self.cmd, self.client, REGISTRY, RESOURCE_GROUP, 'Premium',
-                              location='australiaeast', reservation=RESERVATION)
+    def test_acr_create_and_update_wait_for_registry_before_associating(self):
+        remote_id = RESOURCE_PATH.replace(RESOURCE_GROUP, 'CrossResourceGroup')
+        for operation, write in ((self._create, self.client.begin_create),
+                                 (self._update, self.client.begin_update)):
+            for reservation_arg, expected_path in ((RESERVATION, RESOURCE_PATH), (remote_id, remote_id)):
+                with self.subTest(operation=operation.__name__, reservation=reservation_arg):
+                    self.client.reset_mock()
+                    self.wait.reset_mock()
+                    self.http.reset_mock()
+                    kwargs = {'reservation': reservation_arg}
+                    if operation == self._update:
+                        kwargs['parameters'] = models.RegistryUpdateParameters(tags={'team': 'build'})
+
+                    def associate(*_, **_kwargs):
+                        write.return_value.result.assert_called_once_with()
+                        return response(association(reservation_path=expected_path, registry_id=self.registry_id), 201)
+
+                    self.http.side_effect = associate
+                    self.assertIs(operation(**kwargs), self.registry)
+                    write.assert_called_once()
+                    self.wait.assert_called_once()
+                    self.assertIs(self.wait.call_args.args[-1], write.return_value)
+                    self.assertEqual(request_targets(self.http.call_args_list),
+                                     [arm_target('PUT', expected_path + '/associations/' + REGISTRY)])
+                    self.assertEqual(json.loads(self.http.call_args.kwargs['body']),
+                                     {'properties': {'registryId': self.registry_id}})
+                    parameters = write.call_args.args[2]
+                    self.assertNotIn('reservationId', parameters.get('properties', {}))
+                    if operation == self._update:
+                        self.assertEqual(parameters.tags, {'team': 'build'})
+
+    def test_acr_create_and_update_reservation_rejects_cross_subscription_id(self):
+        remote_id = RESOURCE_PATH.replace(SUBSCRIPTION, '10000000-0000-0000-0000-000000000001')
+        for operation in (self._create, self._update):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaisesRegex(InvalidArgumentValueError, 'same subscription'):
+                    operation(reservation=remote_id)
         self.client.begin_create.assert_not_called()
+        self.client.begin_update.assert_not_called()
+        self.http.assert_not_called()
 
-    @mock.patch('azure.cli.core.commands.LongRunningOperation')
-    @mock.patch.object(api, 'associate_created_registry')
-    @mock.patch.object(api, 'prepare_registry_reservation')
-    def test_acr_create_waits_before_associating(self, prepare, associate, lro):
-        prepare.return_value = resource()
-        created = {'name': REGISTRY}
-        lro.return_value.return_value = created
-        associate.return_value = {'name': REGISTRY, 'reservation': {'name': RESERVATION}}
-        result = custom.acr_create(self.cmd, self.client, REGISTRY, RESOURCE_GROUP, 'Premium',
-                                   location='australiaeast', reservation=RESERVATION)
-        lro.return_value.assert_called_once_with(self.client.begin_create.return_value)
-        associate.assert_called_once_with(self.cmd, created, prepare.return_value, RESOURCE_GROUP, REGISTRY, 1800)
-        self.assertIs(result, associate.return_value)
+    def test_acr_failed_registry_write_does_not_associate(self):
+        for operation, write, kwargs in (
+                (self._create, self.client.begin_create, {}),
+                (self._update, self.client.begin_update,
+                 {'parameters': models.RegistryUpdateParameters(tags={'t': '1'})})):
+            with self.subTest(operation=operation.__name__):
+                write.return_value.result.side_effect = CLIError('Registry write failed')
+                with self.assertRaisesRegex(CLIError, 'Registry write failed'):
+                    operation(reservation=RESERVATION, **kwargs)
+                write.assert_called_once()
+        self.http.assert_not_called()
         self.client.begin_delete.assert_not_called()
 
-    @mock.patch.object(custom, 'get_resource_group_name_by_registry_name', return_value=RESOURCE_GROUP)
-    @mock.patch.object(api, 'enrich_registry_reservation')
-    def test_acr_show_wires_lookup(self, enrich, _resolve_group):
-        result = custom.acr_show(self.cmd, self.client, REGISTRY)
-        enrich.assert_called_once_with(self.cmd, self.client.get.return_value, RESOURCE_GROUP, REGISTRY)
-        self.assertIs(result, enrich.return_value)
+    def test_acr_failed_association_does_not_roll_back_registry_write(self):
+        for operation, write, kwargs in (
+                (self._create, self.client.begin_create, {}),
+                (self._update, self.client.begin_update,
+                 {'parameters': models.RegistryUpdateParameters(tags={'t': '1'})})):
+            with self.subTest(operation=operation.__name__):
+                self.client.reset_mock()
+                self.http.reset_mock()
+                self.http.side_effect = http_error(409)
+                with self.assertRaises(CLIError):
+                    operation(reservation=RESERVATION, **kwargs)
+                self.assertEqual(request_targets(self.http.call_args_list), [arm_target('PUT', ASSOCIATION_PATH)])
+                write.return_value.result.assert_called_once_with()
+                write.assert_called_once()
+                self.client.begin_delete.assert_not_called()
+
+    def test_acr_update_association_only_skips_registry_patch(self):
+        self.http.return_value = response(association(registry_id=self.registry_id), 201)
+        self._update(reservation=RESERVATION)
+        self.client.begin_update.assert_not_called()
+        self.assertEqual(request_targets(self.http.call_args_list), [arm_target('PUT', ASSOCIATION_PATH)])
+
+    def test_acr_update_without_reservation_does_not_search_for_membership(self):
+        self._update(models.RegistryUpdateParameters(tags={'team': 'build'}))
+        self.client.begin_update.assert_called_once()
+        self.http.assert_not_called()
+
+    def test_acr_update_reservation_flags_are_mutually_exclusive(self):
+        with self.assertRaises(MutuallyExclusiveArgumentError):
+            self._update(reservation=RESERVATION, disassociate_reservation=True)
+        self.client.begin_update.assert_not_called()
+        self.http.assert_not_called()
+
+    def test_acr_update_disassociate_searches_subscription_and_deletes_only_full_id_match(self):
+        candidates = [BASE_PATH + '/' + name for name in ('missing', 'forbidden', 'wrong-registry', RESERVATION)]
+        self.http.side_effect = [
+            response({'value': [dict(resource(), id=path, name=path.rsplit('/', 1)[-1]) for path in candidates]}),
+            http_error(404), http_error(403),
+            response(association(reservation_path=candidates[2], registry_id=REGISTRY_ID)),
+            response(association(registry_id=self.registry_id)), response(status=204),
+        ]
+        self._update(disassociate_reservation=True)
+        self.client.begin_update.assert_not_called()
+        self.assertEqual(request_targets(self.http.call_args_list),
+                         [arm_target('GET', SUBSCRIPTION_PATH)]
+                         + [arm_target('GET', path + '/associations/' + REGISTRY) for path in candidates]
+                         + [arm_target('DELETE', ASSOCIATION_PATH)])
+
+    def test_acr_update_disassociate_errors_when_no_matching_association_exists(self):
+        self.http.side_effect = [response({'value': [resource()]}), http_error(404)]
+        with self.assertRaises(CLIError):
+            self._update(disassociate_reservation=True)
+        self.client.begin_update.assert_not_called()
+        self.assertEqual(request_targets(self.http.call_args_list),
+                         [arm_target('GET', SUBSCRIPTION_PATH), arm_target('GET', ASSOCIATION_PATH)])
+
+    def test_acr_show_and_list_use_only_registry_sdk(self):
+        self.assertIs(custom.acr_show(self.cmd, self.client, REGISTRY, RESOURCE_GROUP), self.registry)
+        self.assertEqual(list(custom.acr_list(self.client, RESOURCE_GROUP)), [self.registry])
+        self.assertEqual(list(custom.acr_list(self.client)), [self.registry])
+        self.client.get.assert_called_once_with(RESOURCE_GROUP, REGISTRY)
+        self.client.list_by_resource_group.assert_called_once_with(RESOURCE_GROUP)
+        self.client.list.assert_called_once_with()
+        self.http.assert_not_called()
 
 
 class ReservationCommandTests(unittest.TestCase):
@@ -567,6 +633,7 @@ class ReservationCommandTests(unittest.TestCase):
         output = io.StringIO()
         with mock.patch.object(api, 'get_subscription_id', return_value=SUBSCRIPTION), \
                 mock.patch.object(api, 'send_raw_request', side_effect=responses) as send, \
+                mock.patch.object(api.time, 'sleep'), \
                 mock.patch('azure.cli.core.util.check_connectivity', return_value=False), \
                 mock.patch('requests.sessions.Session.send',
                            side_effect=AssertionError('Unexpected HTTP request')) as transport, \
@@ -608,43 +675,54 @@ class ReservationCommandTests(unittest.TestCase):
 
     def test_acr_reservation_cli_help_loads_without_service_calls(self):
         for verb in ('create', 'show', 'list', 'update', 'delete', 'associate',
-                     'disassociate', 'list-registries', 'wait'):
+                     'disassociate', 'list-associations', 'wait'):
             with self.subTest(verb=verb):
                 output, calls = self._invoke([verb, '--help'], [])
                 self.assertIn('az acr reservation ' + verb, output)
                 self.assertEqual(calls, [])
 
     def test_acr_registry_cli_reservation_help_scope(self):
-        for verb in ('create', 'show', 'update'):
+        for verb in ('create', 'show', 'list', 'update'):
             with self.subTest(verb=verb):
                 output, calls = self._invoke([verb, '--help'], [], command_group=['acr'])
-                if verb == 'create':
-                    self.assertIn('--reservation ', output)
-                    self.assertIn('--reservation-timeout', output)
-                elif verb == 'show':
-                    self.assertIn('reservation field is omitted', output)
-                else:
-                    self.assertNotIn('--reservation', output)
+                self.assertEqual('--reservation ' in output, verb in ('create', 'update'))
+                self.assertEqual('--disassociate-reservation' in output, verb == 'update')
+                self.assertNotIn('--remove-reservation', output)
+                self.assertNotIn('--reservation-timeout', output)
                 self.assertEqual(calls, [])
+
+    def test_acr_registry_cli_disassociate_reservation_is_boolean_and_exclusive(self):
+        registry_id = REGISTRY_ID.replace('/registry-group/', f'/{RESOURCE_GROUP}/')
+        registry = models.Registry(id=registry_id, name=REGISTRY, sku=models.Sku(name='Premium'))
+        client = mock.Mock()
+        client.registries.get.return_value = registry
+        arguments = ['update', '-n', REGISTRY, '-g', RESOURCE_GROUP, '--disassociate-reservation']
+        with mock.patch.object(_client_factory, 'get_acr_service_client', return_value=client):
+            _, calls = self._invoke(arguments + ['--reservation', RESERVATION], [],
+                                    expected_exit=1, command_group=['acr'])
+            self.assertEqual(calls, [])
+            output, calls = self._invoke(arguments, [
+                response({'value': [resource()]}),
+                response(association(registry_id=registry_id)), response(status=204),
+            ], command_group=['acr'])
+        client.registries.begin_update.assert_not_called()
+        self.assertEqual(json.loads(output)['id'], registry_id)
+        self.assertEqual([method for method, _ in request_targets(calls)], ['GET', 'GET', 'DELETE'])
 
     def test_acr_reservation_cli_create_and_update_tiers(self):
         identity = ['-n', RESERVATION, '-g', RESOURCE_GROUP]
         output, calls = self._invoke(
-            ['create'] + identity + ['-l', 'australiaeast', '--stamp-id', 'internal-stamp',
+            ['create'] + identity + ['-l', 'australiaeast',
                                      '--request-rate-tier', 'r4', '--egress-tier', 'e2', '--ingress-tier', 'i1'],
             [response(resource(), 201)])
         properties = json.loads(calls[0].kwargs['body'])['properties']
-        self.assertEqual(properties['requestRateRus'], 4)
-        self.assertEqual(properties['egressGbps'], 32)
-        self.assertEqual(properties['ingressGbps'], 0.5)
+        self.assertEqual(properties, {'requestRateTier': 'R4', 'egressTier': 'E2', 'ingressTier': 'I1'})
         self.assertNotIn('stampId', output)
         output, calls = self._invoke(
-            ['update'] + identity + ['--ingress-tier', 'None'],
-            [response(resource()), response(resource())])
-        properties = json.loads(calls[1].kwargs['body'])['properties']
-        self.assertEqual(properties['ingressGbps'], 0)
-        self.assertEqual(properties['requestRateRus'], 4)
-        self.assertEqual(properties['egressGbps'], 64)
+            ['update'] + identity + ['--ingress-tier', 'I2', '--timeout', '30'],
+            [response(resource())])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0].kwargs['body']), {'properties': {'ingressTier': 'I2'}})
 
     def test_acr_reservation_cli_read_delete_and_wait(self):
         identity = ['-n', RESERVATION, '-g', RESOURCE_GROUP]
@@ -664,32 +742,57 @@ class ReservationCommandTests(unittest.TestCase):
 
     def test_acr_reservation_cli_associations(self):
         identity = ['-n', RESERVATION, '-g', RESOURCE_GROUP]
-        for verb in ('associate', 'disassociate'):
+        for verb, responses, methods in (
+                ('associate', [response(association('Provisioning'), 200), response(association())], ['PUT', 'GET']),
+                ('disassociate', [response(association()), response(status=202), http_error(404)],
+                 ['GET', 'DELETE', 'GET'])):
             with self.subTest(verb=verb):
                 output, calls = self._invoke(
-                    [verb] + identity + ['--registry-name', REGISTRY, '--no-wait'], [response(status=204)])
-                self.assertEqual(json.loads(calls[0].kwargs['body']), {'registryName': REGISTRY})
-                self.assertEqual(len(calls), 1)
-        output, _calls = self._invoke(
-            ['list-registries'] + identity, [response({'value': [association('Migrating')]})])
-        self.assertEqual(json.loads(output)[0]['associationState'], 'Updating')
+                    [verb] + identity + ['--registry', REGISTRY_ID], responses)
+                targets = request_targets(calls)
+                self.assertEqual([method for method, _ in targets], methods)
+                self.assertTrue(all(url.endswith(versioned_path(ASSOCIATION_PATH)) for _, url in targets))
+                if verb == 'associate':
+                    self.assertEqual(json.loads(calls[0].kwargs['body']), {'properties': {'registryId': REGISTRY_ID}})
+                self.assertEqual(output.strip(), '')
+        item = association('Provisioning')
+        item['properties']['ledgerKey'] = 'private'
+        output, calls = self._invoke(['list-associations'] + identity, [response({'value': [item]})])
+        [(method, url)] = request_targets(calls)
+        self.assertEqual(method, 'GET')
+        self.assertTrue(url.endswith(versioned_path(ASSOCIATIONS_PATH)))
+        self.assertEqual(json.loads(output), [dict(association('Provisioning'), resourceGroup=RESOURCE_GROUP)])
 
-    def test_acr_reservation_cli_requires_stamp_and_rejects_raw_capacity(self):
+    def test_acr_reservation_cli_resolves_registry_name_across_resource_groups(self):
+        identity = ['-n', RESERVATION, '-g', RESOURCE_GROUP]
+        with mock.patch('azure.cli.command_modules.acr._utils.get_resource_id_by_registry_name',
+                        return_value=REGISTRY_ID) as resolve:
+            _, calls = self._invoke(['associate'] + identity + ['-r', REGISTRY], [response(association(), 201)])
+            resolve.assert_called_once_with(mock.ANY, REGISTRY)
+            self.assertEqual(json.loads(calls[0].kwargs['body']), {'properties': {'registryId': REGISTRY_ID}})
+            resolve.reset_mock()
+            _, calls = self._invoke(['disassociate'] + identity + ['--registry', REGISTRY],
+                                    [response(association()), response(status=204)])
+            resolve.assert_called_once_with(mock.ANY, REGISTRY)
+            targets = request_targets(calls)
+            self.assertEqual([method for method, _ in targets], ['GET', 'DELETE'])
+            self.assertTrue(all(url.endswith(versioned_path(ASSOCIATION_PATH)) for _, url in targets))
+
+    def test_acr_reservation_cli_rejects_obsolete_arguments(self):
         for arguments in (
-                ['create', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--request-rate-tier', 'R4'],
-                ['create', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--stamp-id', 'stamp',
+                ['create', '-n', RESERVATION, '-g', RESOURCE_GROUP, '-l', 'australiaeast',
+                 '--request-rate-tier', 'R4', '--stamp-id', 'stamp'],
+                ['create', '-n', RESERVATION, '-g', RESOURCE_GROUP, '-l', 'australiaeast',
                  '--request-rate-tier', '100'],
+                ['update', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--request-rate-tier', 'None'],
                 ['update', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--request-rate-rus', '100'],
-                ['update', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--set', 'properties.requestRateRus=100']):
+                ['associate', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--registry-name', REGISTRY],
+                ['associate', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--registry-id', REGISTRY_ID],
+                ['disassociate', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--registry', REGISTRY_ID, '--no-wait'],
+                ['delete', '-n', RESERVATION, '-g', RESOURCE_GROUP, '--yes', '--no-wait']):
             with self.subTest(arguments=arguments):
                 _output, calls = self._invoke(arguments, [], expected_exit=2)
                 self.assertEqual(calls, [])
-
-    def test_acr_registry_cli_update_rejects_reservation(self):
-        _output, calls = self._invoke(
-            ['update', '-n', REGISTRY, '-g', RESOURCE_GROUP, '--reservation', RESERVATION],
-            [], expected_exit=2, command_group=['acr'])
-        self.assertEqual(calls, [])
 
     def test_acr_reservation_cli_show_not_found_exits_three(self):
         self._invoke(['show', '-n', RESERVATION, '-g', RESOURCE_GROUP],

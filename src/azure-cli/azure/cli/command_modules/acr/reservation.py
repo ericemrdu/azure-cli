@@ -4,13 +4,11 @@
 # --------------------------------------------------------------------------------------------
 
 import json
-import math
 import re
 import time
 from urllib.parse import quote, urljoin
 
 from knack.log import get_logger
-from knack.util import CLIError
 from requests.exceptions import RequestException
 
 from azure.cli.core.azclierror import (
@@ -18,24 +16,30 @@ from azure.cli.core.azclierror import (
     InvalidArgumentValueError, RequiredArgumentMissingError, ResourceNotFoundError, UnauthorizedError,
 )
 from azure.cli.core.commands.client_factory import get_subscription_id
-from azure.cli.core.util import is_same_origin, send_raw_request, todict
+from azure.cli.core.util import is_same_origin, send_raw_request
+from azure.mgmt.core.tools import resource_id
 
 logger = get_logger(__name__)
 
-API_VERSION = '2026-09-01-preview'
+API_VERSION = '2027-01-01-preview'
 DEFAULT_TIMEOUT = 1800
 POLL_INTERVAL = 15
-REQUEST_RATE_TIERS = {f'R{n}': n for n in (1, 2, 4, 8, 16, 32, 64)}
-EGRESS_TIERS = {f'E{n}': 16 * n for n in (1, 2, 4, 8, 16, 32)}
-INGRESS_TIERS = {f'I{n}': 0.5 * n for n in (1, 2, 4, 8, 16)}
+REQUEST_RATE_TIERS = tuple(f'R{n}' for n in (1, 2, 4, 8, 16, 32, 64))
+EGRESS_TIERS = tuple(f'E{n}' for n in (1, 2, 4, 8, 16, 32))
+INGRESS_TIERS = tuple(f'I{n}' for n in (1, 2, 4, 8, 16))
 _DIMENSIONS = (
-    ('requestRateTier', 'requestRateRus', 'reservedRequestRate', REQUEST_RATE_TIERS),
-    ('egressTier', 'egressGbps', 'reservedEgressGbps', EGRESS_TIERS),
-    ('ingressTier', 'ingressGbps', 'reservedIngressGbps', INGRESS_TIERS),
+    ('requestRateTier', REQUEST_RATE_TIERS),
+    ('egressTier', EGRESS_TIERS),
+    ('ingressTier', INGRESS_TIERS),
 )
-_ASSOCIATION_STATES = {'Migrating': 'Updating', 'Removing': 'Updating', 'Active': 'Succeeded'}
+_REGISTRY_ID = re.compile(
+    r'/subscriptions/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/resourceGroups/([^/%\\?#]{1,90})'
+    r'/providers/Microsoft\.ContainerRegistry/registries/([a-z0-9]{5,50})', re.IGNORECASE | re.ASCII)
+_RESERVATION_ID = re.compile(
+    r'/subscriptions/([^/]+)/resourceGroups/([^/%\\?#]{1,90})'
+    r'/providers/Microsoft\.ContainerRegistry/capacityReservations/([^/]+)', re.IGNORECASE | re.ASCII)
 _PUBLIC_PROPERTIES = (
-    'requestRateTier', 'egressTier', 'ingressTier',
+    'requestRateTier', 'egressTier', 'ingressTier', 'tierCatalogVersion',
     'provisioningState', 'statusReason', 'earliestDeletableAt', 'createdAt', 'lastModifiedAt',
 )
 
@@ -96,9 +100,9 @@ def _collection_path(cmd, resource_group_name=None):
 
 
 def _resource_path(cmd, reservation_name, resource_group_name):
-    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,62}', reservation_name):
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{2,62}', reservation_name):
         raise InvalidArgumentValueError(
-            'Reservation names must contain 1-63 letters, digits or hyphens and start with a letter or digit.')
+            'Reservation names must contain 3-63 letters, digits or hyphens and start with a letter or digit.')
     return _collection_path(cmd, resource_group_name) + '/' + reservation_name
 
 
@@ -129,24 +133,21 @@ def _public_reservation(resource):
     return result
 
 
-def _list(cmd, path, method='GET'):
-    items = []
+def _list(cmd, path):
     url = _api_url(path)
     visited = set()
     while url:
         if url in visited:
             raise AzureResponseError('The capacity reservation API returned a repeated pagination link.')
         visited.add(url)
-        result = _json_object(_request(cmd, method, url))
+        result = _json_object(_request(cmd, 'GET', url))
         page = result.get('value')
         if not isinstance(page, list) or any(not isinstance(item, dict) for item in page):
             raise AzureResponseError('The capacity reservation API returned an invalid list.')
-        items.extend(page)
+        yield from page
         url = result.get('nextLink')
         if url is not None and not isinstance(url, str):
             raise AzureResponseError('The capacity reservation API returned an invalid pagination link.')
-        method = 'GET'
-    return items
 
 
 def _validate_timeout(timeout):
@@ -178,11 +179,14 @@ def _check_failure(state, detail):
         raise AzureResponseError(f'Capacity reservation operation {state.lower()}. {message}')
 
 
-def _finish(cmd, path, response, no_wait, timeout):
+def _finish(cmd, path, response, no_wait, timeout, expected_tiers=None):
     resource = _json_object(response) if response.content else None
     if no_wait:
         return _public_reservation(resource) if resource is not None else None
     monitor = response.headers.get('Azure-AsyncOperation')
+    if not monitor and response.status_code == 202:
+        # The RP also returns the operation-status URL in Location.
+        monitor = response.headers.get('Location')
     deadline = time.monotonic() + timeout
     while True:
         if resource is not None:
@@ -190,7 +194,10 @@ def _finish(cmd, path, response, no_wait, timeout):
             state = properties.get('provisioningState')
             _check_failure(state, properties.get('statusReason'))
             if state == 'Succeeded' and response.status_code != 202:
-                # TODO: POC resize rollback also reports Succeeded. Verify requested floors once the contract improves.
+                # The RP can return Succeeded after restoring the previous tiers on a failed resize.
+                if expected_tiers and any(properties.get(key) != value for key, value in expected_tiers.items()):
+                    raise AzureResponseError(
+                        'The capacity reservation resize completed without applying all requested tiers.')
                 return _public_reservation(resource)
         _pause(deadline, response)
         if monitor:
@@ -200,55 +207,34 @@ def _finish(cmd, path, response, no_wait, timeout):
             error = operation.get('error') or {}
             _check_failure(state, error.get('message') if isinstance(error, dict) else None)
             if state == 'Succeeded':
-                resource = _get(cmd, path)
-                properties = _properties(resource)
-                _check_failure(properties.get('provisioningState'), properties.get('statusReason'))
-                if properties.get('provisioningState') == 'Succeeded':
-                    return _public_reservation(resource)
+                response = _request(cmd, 'GET', _api_url(path))
+                resource = _json_object(response)
+                monitor = None
             else:
-                resource = None
+                resource = operation if isinstance(operation.get('properties'), dict) else None
         else:
             response = _request(cmd, 'GET', _api_url(path))
             resource = _json_object(response)
 
 
-def _tier_properties(request_rate_tier, egress_tier, ingress_tier, current=None):
+def _tier_properties(request_rate_tier, egress_tier, ingress_tier):
     properties = {}
-    for (label, amount, reserved, tiers), selected in zip(
-            _DIMENSIONS, (request_rate_tier, egress_tier, ingress_tier)):
+    for (label, tiers), selected in zip(_DIMENSIONS, (request_rate_tier, egress_tier, ingress_tier)):
         if selected is None:
-            if current is None:
-                properties[amount] = 0
-                continue
-            value = current.get(reserved)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                raise AzureResponseError(f'The capacity reservation response has an invalid {reserved} value.')
-            properties[amount] = value
-            if current.get(label) is not None:
-                properties[label] = current[label]
             continue
-        if selected == 'None':
-            if current is None:
-                raise InvalidArgumentValueError('None is only supported when updating a reservation.')
-            properties[amount] = 0
-        elif selected in tiers:
-            properties[amount] = tiers[selected]
-        else:
+        if selected not in tiers:
             raise InvalidArgumentValueError(f'Invalid tier {selected!r}. Choose one of: {", ".join(tiers)}.')
         properties[label] = selected
-    if not any(properties[amount] > 0 for _, amount, _, _ in _DIMENSIONS):
-        raise InvalidArgumentValueError('At least one reserved dimension must have a specified tier.')
+    if not properties:
+        raise RequiredArgumentMissingError('Specify at least one reservation tier.')
     return properties
 
 
-def acr_reservation_create(cmd, reservation_name, resource_group_name, stamp_id, location,
+def acr_reservation_create(cmd, reservation_name, resource_group_name, location,
                            request_rate_tier=None, egress_tier=None, ingress_tier=None, tags=None,
                            no_wait=False, timeout=DEFAULT_TIMEOUT):
     _validate_timeout(timeout)
-    if not stamp_id.strip():
-        raise InvalidArgumentValueError('--stamp-id must not be empty.')
     properties = _tier_properties(request_rate_tier, egress_tier, ingress_tier)
-    properties['stampId'] = stamp_id
     body = {'location': location, 'properties': properties}
     if tags is not None:
         body['tags'] = tags
@@ -279,134 +265,138 @@ def acr_reservation_update(cmd, reservation_name, resource_group_name,
                            request_rate_tier=None, egress_tier=None, ingress_tier=None, tags=None,
                            no_wait=False, timeout=DEFAULT_TIMEOUT):
     _validate_timeout(timeout)
-    if all(value is None for value in (request_rate_tier, egress_tier, ingress_tier, tags)):
-        raise RequiredArgumentMissingError('Specify a tier or --tags to update.')
+    properties = _tier_properties(request_rate_tier, egress_tier, ingress_tier)
     path = _resource_path(cmd, reservation_name, resource_group_name)
-    current = _properties(_get(cmd, path))
-    # TODO: Remove read/merge when the POC PATCH preserves omitted dimensions instead of resetting them to zero.
-    body = {'properties': _tier_properties(request_rate_tier, egress_tier, ingress_tier, current)}
+    body = {'properties': properties}
     if tags is not None:
         body['tags'] = tags
-    return _finish(cmd, path, _request(cmd, 'PATCH', _api_url(path), body), no_wait, timeout)
+    return _finish(cmd, path, _request(cmd, 'PATCH', _api_url(path), body), no_wait, timeout, properties)
 
 
-def acr_reservation_delete(cmd, reservation_name, resource_group_name, no_wait=False, timeout=DEFAULT_TIMEOUT):
-    _validate_timeout(timeout)
+def acr_reservation_delete(cmd, reservation_name, resource_group_name):
     path = _resource_path(cmd, reservation_name, resource_group_name)
     response = _request(cmd, 'DELETE', _api_url(path))
-    if response.status_code == 204 or no_wait:
-        return
-    deadline = time.monotonic() + timeout
-    while True:
-        _pause(deadline, response)
-        try:
-            response = _request(cmd, 'GET', _api_url(path))
-        except ResourceNotFoundError:
-            return
-        properties = _properties(_json_object(response))
-        _check_failure(properties.get('provisioningState'), properties.get('statusReason'))
+    if response.status_code != 204:
+        raise AzureResponseError(f'Expected an empty capacity reservation response, got HTTP {response.status_code}.')
 
 
-def _associations(cmd, path):
-    associations = _list(cmd, path + '/listRegistries', method='POST')
-    for item in associations:
-        if any(not isinstance(item.get(key), str) or not item[key] for key in ('registryId', 'associationState')):
-            raise AzureResponseError('The capacity reservation API returned an invalid registry association.')
-    return associations
+def registry_reservation_path(cmd, reservation, resource_group_name):
+    if not reservation.startswith('/'):
+        return _resource_path(cmd, reservation, resource_group_name)
+    match = _RESERVATION_ID.fullmatch(reservation)
+    if not match or match[2] in ('.', '..') or match[2] != match[2].strip() or not match[2].isprintable():
+        raise InvalidArgumentValueError('--reservation must be a capacity reservation name or full ARM resource ID.')
+    if match[1].lower() != get_subscription_id(cmd.cli_ctx).lower():
+        raise InvalidArgumentValueError('--reservation must be in the same subscription as the registry.')
+    return _resource_path(cmd, match[3], match[2])
 
 
 def _public_association(association):
-    result = {key: association[key] for key in ('registryId', 'associationState', 'associatedAt') if key in association}
-    state = result.get('associationState')
-    result['associationState'] = _ASSOCIATION_STATES.get(state, state)
+    properties = _properties(association)
+    registry_id = properties.get('registryId')
+    state = properties.get('provisioningState')
+    if (not isinstance(registry_id, str) or not _REGISTRY_ID.fullmatch(registry_id) or
+            not isinstance(state, str) or not state):
+        raise AzureResponseError('The capacity reservation API returned an invalid registry association.')
+    result = {key: association[key] for key in ('id', 'name', 'type') if key in association}
+    result['properties'] = {key: properties[key] for key in ('registryId', 'provisioningState', 'timestamp')
+                            if key in properties}
     return result
 
 
-def acr_reservation_list_registries(cmd, reservation_name, resource_group_name):
+def acr_reservation_list_associations(cmd, reservation_name, resource_group_name):
     path = _resource_path(cmd, reservation_name, resource_group_name)
-    return [_public_association(item) for item in _associations(cmd, path)]
+    return [_public_association(item) for item in _list(cmd, path + '/associations')]
 
 
-def _change_association(cmd, reservation_name, resource_group_name, registry_name, remove, no_wait, timeout):
-    _validate_timeout(timeout)
-    path = _resource_path(cmd, reservation_name, resource_group_name)
-    action = 'disassociate' if remove else 'associate'
-    _request(cmd, 'POST', _api_url(path + '/' + action), {'registryName': registry_name})
-    if no_wait:
-        return None
-    deadline = time.monotonic() + timeout
-    while True:
-        matches = [item for item in _associations(cmd, path)
-                   if str(item.get('registryId', '')).lower() == registry_name.lower()]
-        if len(matches) > 1:
-            raise AzureResponseError('The API returned multiple associations for the same registry.')
-        if remove and not matches:
+def _association_path(cmd, path, registry_id):
+    match = _REGISTRY_ID.fullmatch(registry_id)
+    if not match or match[2] in ('.', '..') or match[2] != match[2].strip() or not match[2].isprintable():
+        raise InvalidArgumentValueError('--registry must be a registry name or full ARM resource ID.')
+    if match[1].lower() != get_subscription_id(cmd.cli_ctx).lower():
+        raise InvalidArgumentValueError('--registry must be in the same subscription as the reservation.')
+    return path + '/associations/' + match[3]
+
+
+def _association_state(response, registry_id, *, discover=False):
+    properties = _public_association(_json_object(response))['properties']
+    if properties['registryId'].lower() != registry_id.lower():
+        if discover:
             return None
-        if matches:
-            state = matches[0].get('associationState')
-            _check_failure(state, None)
-            if not remove and state == 'Active':
-                return _public_association(matches[0])
-        # TODO: Surface migration failures when the POC exposes a failure state/reason instead of pending forever.
-        _pause(deadline)
+        raise AzureResponseError('The association references a different registry. Check the full registry ID.')
+    return properties['provisioningState']
 
 
-def acr_reservation_associate(cmd, reservation_name, resource_group_name, registry_name,
-                              no_wait=False, timeout=DEFAULT_TIMEOUT):
-    return _change_association(cmd, reservation_name, resource_group_name, registry_name, False, no_wait, timeout)
+def _associate(cmd, path, registry_id):
+    url = _api_url(_association_path(cmd, path, registry_id))
+    response = _request(cmd, 'PUT', url, {'properties': {'registryId': registry_id}})
+    deadline = time.monotonic() + DEFAULT_TIMEOUT
+    while True:
+        state = _association_state(response, registry_id)
+        if state == 'Succeeded':
+            return
+        if state != 'Provisioning':
+            raise AzureResponseError(f'Unexpected registry association state: {state}. Check the association.')
+        _pause(deadline, response)
+        response = _request(cmd, 'GET', url)
 
 
-def acr_reservation_disassociate(cmd, reservation_name, resource_group_name, registry_name,
-                                 no_wait=False, timeout=DEFAULT_TIMEOUT):
-    return _change_association(cmd, reservation_name, resource_group_name, registry_name, True, no_wait, timeout)
-
-
-def prepare_registry_reservation(cmd, reservation_name, resource_group_name, location, timeout):
-    _validate_timeout(timeout)
-    reservation = acr_reservation_show(cmd, reservation_name, resource_group_name)
-    if _properties(reservation).get('provisioningState') != 'Succeeded':
-        raise InvalidArgumentValueError('The capacity reservation must be provisioned before creating the registry.')
-    if str(reservation.get('location', '')).replace(' ', '').lower() != str(location).replace(' ', '').lower():
-        raise InvalidArgumentValueError('The registry and capacity reservation must be in the same region.')
-    return reservation
-
-
-def associate_created_registry(cmd, registry, reservation, resource_group_name, registry_name, timeout):
-    name = reservation['name']
+def _disassociate(cmd, path, registry_id, *, discover=False):
+    url = _api_url(_association_path(cmd, path, registry_id))
     try:
-        association = acr_reservation_associate(cmd, name, resource_group_name, registry_name, timeout=timeout)
-    except CLIError as ex:
-        raise AzureResponseError(
-            f"Registry '{registry_name}' was created, but reservation association did not complete. "
-            f"The registry has not been deleted. {ex}",
-            recommendation=f'Check the association and retry with: az acr reservation associate --name "{name}" '
-            f'--resource-group "{resource_group_name}" --registry-name "{registry_name}"') from ex
-    result = todict(registry)
-    result['reservation'] = {
-        'id': reservation['id'], 'name': name, 'associationState': association['associationState'],
-    }
-    return result
+        response = _request(cmd, 'GET', url)
+    except ResourceNotFoundError:
+        return False
+    except ForbiddenError:
+        if discover:
+            return False
+        raise
+    if _association_state(response, registry_id, discover=discover) is None:
+        return False
+    response = _request(cmd, 'DELETE', url)
+    if response.status_code == 204:
+        return True
+    if response.status_code != 202:
+        raise AzureResponseError(f'Unexpected association deletion response: HTTP {response.status_code}.')
+    deadline = time.monotonic() + DEFAULT_TIMEOUT
+    while True:
+        _pause(deadline, response)
+        try:
+            response = _request(cmd, 'GET', url)
+        except ResourceNotFoundError:
+            return True
+        if _association_state(response, registry_id) != 'Deleting':
+            raise AzureResponseError('The association is no longer deleting. Check the association before retrying.')
 
 
-def enrich_registry_reservation(cmd, registry, resource_group_name, registry_name):
-    # The POC API is deployed in Dogfood only; preserve existing show behaviour in other clouds.
-    if cmd.cli_ctx.cloud.name.lower() not in ('dogfood', 'azuredogfood'):
-        return registry
-    try:
-        matches = []
-        for reservation in acr_reservation_list(cmd, resource_group_name):
-            for association in acr_reservation_list_registries(cmd, reservation['name'], resource_group_name):
-                if str(association.get('registryId', '')).lower() == registry_name.lower():
-                    matches.append({
-                        'id': reservation['id'], 'name': reservation['name'],
-                        'associationState': association['associationState'],
-                    })
-        if len(matches) > 1:
-            raise AzureResponseError('The registry appears in more than one capacity reservation.')
-    except CLIError as ex:
-        logger.warning(
-            'Could not determine the registry capacity reservation; the reservation field is omitted. %s', ex)
-        return registry
-    result = todict(registry)
-    result['reservation'] = matches[0] if matches else None
-    return result
+def change_registry_reservation(cmd, resource_group_name, registry_name, path):
+    registry_id = resource_id(subscription=get_subscription_id(cmd.cli_ctx), resource_group=resource_group_name,
+                              namespace='Microsoft.ContainerRegistry', type='registries', name=registry_name)
+    if path is not None:
+        _associate(cmd, path, registry_id)
+        return
+    for item in _list(cmd, _collection_path(cmd)):
+        candidate = item.get('id')
+        if not isinstance(candidate, str) or not _RESERVATION_ID.fullmatch(candidate):
+            raise AzureResponseError('The reservation list returned an invalid resource ID.')
+        candidate = registry_reservation_path(cmd, candidate, resource_group_name)
+        if _disassociate(cmd, candidate, registry_id, discover=True):
+            return
+    raise ResourceNotFoundError(
+        'No matching association was visible. Check reservation read permissions or use '
+        'az acr reservation disassociate with the reservation name and registry ID.')
+
+
+def _resolve_registry_id(cmd, registry):
+    if re.fullmatch(r'[a-zA-Z0-9]{5,50}', registry):
+        from ._utils import get_resource_id_by_registry_name
+        return get_resource_id_by_registry_name(cmd.cli_ctx, registry)
+    return registry
+
+
+def acr_reservation_associate(cmd, reservation_name, resource_group_name, registry):
+    _associate(cmd, _resource_path(cmd, reservation_name, resource_group_name), _resolve_registry_id(cmd, registry))
+
+
+def acr_reservation_disassociate(cmd, reservation_name, resource_group_name, registry):
+    _disassociate(cmd, _resource_path(cmd, reservation_name, resource_group_name), _resolve_registry_id(cmd, registry))

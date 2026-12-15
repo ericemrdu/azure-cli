@@ -219,10 +219,10 @@ def load_command_table(self, _):
         g.show_command('show', 'acr_reservation_show')
         g.command('list', 'acr_reservation_list')
         g.command('update', 'acr_reservation_update', supports_no_wait=True)
-        g.command('delete', 'acr_reservation_delete', confirmation=True, supports_no_wait=True)
-        g.command('associate', 'acr_reservation_associate', supports_no_wait=True, table_transformer=None)
-        g.command('disassociate', 'acr_reservation_disassociate', supports_no_wait=True, table_transformer=None)
-        g.command('list-registries', 'acr_reservation_list_registries', table_transformer=None)
+        g.command('delete', 'acr_reservation_delete', confirmation=True)
+        g.command('associate', 'acr_reservation_associate', table_transformer=None)
+        g.command('disassociate', 'acr_reservation_disassociate', table_transformer=None)
+        g.command('list-associations', 'acr_reservation_list_associations', table_transformer=None)
         g.wait_command('wait', 'acr_reservation_wait_get')
 
     with self.command_group('acr', acr_import_util) as g:

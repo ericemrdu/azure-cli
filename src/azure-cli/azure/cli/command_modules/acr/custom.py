@@ -58,6 +58,18 @@ def acr_list(client, resource_group_name=None):
     return client.list()
 
 
+def _reservation_path(cmd, resource_group_name, reservation, disassociate=False):
+    from azure.cli.core.azclierror import MutuallyExclusiveArgumentError
+    from .reservation import registry_reservation_path
+    if disassociate and reservation is not None:
+        raise MutuallyExclusiveArgumentError('Use either --reservation or --disassociate-reservation, not both.')
+    if reservation is None and not disassociate:
+        return None
+    if cmd.cli_ctx.cloud.profile != 'latest':
+        raise InvalidArgumentValueError('Registry reservation assignment requires the latest API profile.')
+    return None if disassociate else registry_reservation_path(cmd, reservation, resource_group_name)
+
+
 def acr_create(cmd,
                client,
                registry_name,
@@ -81,8 +93,7 @@ def acr_create(cmd,
                data_endpoint_enabled=None,
                endpoint_protocol=None,
                writable_cache_repos=None,
-               reservation=None,
-               reservation_timeout=1800):
+               reservation=None):
     if default_action and sku not in get_premium_sku(cmd):
         raise CLIError(NETWORK_RULE_NOT_SUPPORTED)
 
@@ -131,36 +142,34 @@ def acr_create(cmd,
     _handle_network_bypass(cmd, registry, allow_trusted_services)
     _handle_export_policy(cmd, registry, allow_exports)
 
-    reservation_info = None
-    if reservation is not None:
-        from .reservation import prepare_registry_reservation
-        reservation_info = prepare_registry_reservation(
-            cmd, reservation, resource_group_name, location, reservation_timeout)
-
+    path = _reservation_path(cmd, resource_group_name, reservation)
     lro_poller = client.begin_create(resource_group_name, registry_name, registry)
+    if not workspace and path is None:
+        return lro_poller
 
-    if workspace or reservation_info is not None:
+    from azure.cli.core.commands import LongRunningOperation
+    acr = LongRunningOperation(cmd.cli_ctx)(lro_poller)
+    if path is not None:
+        from .reservation import change_registry_reservation
+        try:
+            change_registry_reservation(cmd, resource_group_name, registry_name, path)
+        except CLIError as ex:
+            from azure.cli.core.azclierror import AzureResponseError
+            raise AzureResponseError(
+                f'Registry {registry_name} was created, but association could not be confirmed. {ex} '
+                f'Retry with az acr update -n {registry_name} -g "{resource_group_name}" '
+                f'--reservation "{reservation}".') from ex
+    if workspace:
         from azure.mgmt.core.tools import is_valid_resource_id, resource_id
-        from azure.cli.core.commands import LongRunningOperation
         from azure.cli.core.commands.client_factory import get_subscription_id
-        acr = LongRunningOperation(cmd.cli_ctx)(lro_poller)
-        if reservation_info is not None:
-            from .reservation import associate_created_registry
-            associated_acr = associate_created_registry(
-                cmd, acr, reservation_info, resource_group_name, registry_name, reservation_timeout)
-        if workspace:
-            if not is_valid_resource_id(workspace):
-                workspace = resource_id(subscription=get_subscription_id(cmd.cli_ctx),
-                                        resource_group=resource_group_name,
-                                        namespace='microsoft.OperationalInsights',
-                                        type='workspaces',
-                                        name=workspace)
-            _create_diagnostic_settings(cmd.cli_ctx, acr, workspace)
-        if reservation_info is not None:
-            return associated_acr
-        return acr
-
-    return lro_poller
+        if not is_valid_resource_id(workspace):
+            workspace = resource_id(subscription=get_subscription_id(cmd.cli_ctx),
+                                    resource_group=resource_group_name,
+                                    namespace='microsoft.OperationalInsights',
+                                    type='workspaces',
+                                    name=workspace)
+        _create_diagnostic_settings(cmd.cli_ctx, acr, workspace)
+    return acr
 
 
 def acr_delete(cmd, client, registry_name, resource_group_name=None, yes=False):
@@ -170,10 +179,8 @@ def acr_delete(cmd, client, registry_name, resource_group_name=None, yes=False):
 
 
 def acr_show(cmd, client, registry_name, resource_group_name=None):
-    from .reservation import enrich_registry_reservation
     resource_group_name = get_resource_group_name_by_registry_name(cmd.cli_ctx, registry_name, resource_group_name)
-    registry = client.get(resource_group_name, registry_name)
-    return enrich_registry_reservation(cmd, registry, resource_group_name, registry_name)
+    return client.get(resource_group_name, registry_name)
 
 
 def acr_update_custom(cmd,
@@ -283,8 +290,12 @@ def acr_update_set(cmd,
                    client,
                    registry_name,
                    resource_group_name=None,
-                   parameters=None):
-    registry, resource_group_name = get_registry_by_name(cmd.cli_ctx, registry_name, resource_group_name)
+                   parameters=None,
+                   reservation=None,
+                   disassociate_reservation=False):
+    resource_group_name = get_resource_group_name_by_registry_name(cmd.cli_ctx, registry_name, resource_group_name)
+    path = _reservation_path(cmd, resource_group_name, reservation, disassociate_reservation)
+    registry = client.get(resource_group_name, registry_name)
 
     if parameters.network_rule_set and registry.sku.name not in get_premium_sku(cmd):
         raise CLIError(NETWORK_RULE_NOT_SUPPORTED)
@@ -312,7 +323,16 @@ def acr_update_set(cmd,
                 "when using regional endpoints."
             )
 
-    return client.begin_update(resource_group_name, registry_name, parameters)
+    if path is None and not disassociate_reservation:
+        return client.begin_update(resource_group_name, registry_name, parameters)
+
+    from .reservation import change_registry_reservation
+    if parameters:
+        from azure.cli.core.commands import LongRunningOperation
+        poller = client.begin_update(resource_group_name, registry_name, parameters)
+        registry = LongRunningOperation(cmd.cli_ctx)(poller)
+    change_registry_reservation(cmd, resource_group_name, registry_name, path)
+    return registry
 
 
 def acr_show_endpoints(cmd,

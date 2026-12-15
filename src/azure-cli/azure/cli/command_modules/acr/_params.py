@@ -285,9 +285,13 @@ def load_arguments(self, _):  # pylint: disable=too-many-statements
     with self.argument_context('acr repository untag') as c:
         c.argument('image', options_list=['--image', '-t'], help="The name of the image. May include a tag in the format 'name:tag'.")
 
+    for scope in ['acr create', 'acr update']:
+        with self.argument_context(scope) as c:
+            c.argument('reservation', is_preview=True, help='Capacity reservation name or ARM resource ID. Use the full ID for a reservation in a different resource group. The reservation must be in the same subscription and home region.')
+    with self.argument_context('acr update') as c:
+        c.argument('disassociate_reservation', action='store_true', is_preview=True,
+                   help='Find and detach the current reservation. Requires read access to reservations and associations in the subscription.')
     with self.argument_context('acr create') as c:
-        c.argument('reservation', is_preview=True, help='Name of a capacity reservation in the same subscription, resource group and region. Create the registry, then associate it and wait. The registry is preserved if association fails.')
-        c.argument('reservation_timeout', type=int, help='Maximum time in seconds to wait for the reservation association after registry creation. Only used with --reservation.')
         c.argument('registry_name', completer=None, validator=None)
         c.argument('deployment_name', validator=None)
         c.argument('location', validator=get_default_location_from_resource_group)
@@ -297,16 +301,16 @@ def load_arguments(self, _):  # pylint: disable=too-many-statements
     from .reservation import REQUEST_RATE_TIERS, EGRESS_TIERS, INGRESS_TIERS
     with self.argument_context('acr reservation') as c:
         c.argument('reservation_name', options_list=['--name', '-n'], id_part='name', help='Name of the capacity reservation.', completer=None)
-        c.argument('registry_name', options_list=['--registry-name'], configured_default=None, validator=None, id_part=None, help='Name of an existing registry in the reservation subscription and resource group.')
-        c.argument('stamp_id', help='Identifier of the onboarded Dogfood stamp supplying capacity. Required for the POC; excluded from command output.')
+        c.argument('registry', options_list=['--registry', '-r'],
+                   help='Name or full ARM resource ID of a registry in the same subscription, including other resource groups.')
         c.argument('no_wait', action='store_true', help='Do not wait for the operation to complete.')
+        c.argument('timeout', type=int, help='Maximum time in seconds to wait for the operation to complete.')
 
     for scope in ['acr reservation create', 'acr reservation update']:
         with self.argument_context(scope) as c:
-            extra = ['None'] if scope.endswith('update') else []
-            c.argument('request_rate_tier', arg_type=get_enum_type(list(REQUEST_RATE_TIERS) + extra), help='Request-rate tier. R1 reserves 1 RU; each tier doubles the capacity.')
-            c.argument('egress_tier', arg_type=get_enum_type(list(EGRESS_TIERS) + extra), help='Egress tier. E1 reserves 16 Gbps; each tier doubles the capacity.')
-            c.argument('ingress_tier', arg_type=get_enum_type(list(INGRESS_TIERS) + extra), help='Ingress tier. I1 reserves 0.5 Gbps; each tier doubles the capacity.')
+            c.argument('request_rate_tier', arg_type=get_enum_type(list(REQUEST_RATE_TIERS)), help='Request-rate tier. R1 reserves 1 RU; each tier doubles the capacity.')
+            c.argument('egress_tier', arg_type=get_enum_type(list(EGRESS_TIERS)), help='Egress tier. E1 reserves 16 Gbps; each tier doubles the capacity.')
+            c.argument('ingress_tier', arg_type=get_enum_type(list(INGRESS_TIERS)), help='Ingress tier. I1 reserves 0.5 Gbps; each tier doubles the capacity.')
     with self.argument_context('acr reservation create') as c:
         c.argument('location', validator=get_default_location_from_resource_group, required=False)
 
