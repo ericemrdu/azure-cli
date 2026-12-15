@@ -32,6 +32,7 @@ _DIMENSIONS = (
     ('egressTier', EGRESS_TIERS),
     ('ingressTier', INGRESS_TIERS),
 )
+_REGISTRY_NAME = re.compile(r'[a-zA-Z0-9]{5,50}')
 _REGISTRY_ID = re.compile(
     r'/subscriptions/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/resourceGroups/([^/%\\?#]{1,90})'
     r'/providers/Microsoft\.ContainerRegistry/registries/([a-z0-9]{5,50})', re.IGNORECASE | re.ASCII)
@@ -318,13 +319,23 @@ def _association_path(cmd, path, registry_id):
     return path + '/associations/' + match[3]
 
 
-def _association_state(response, registry_id, *, discover=False):
-    properties = _public_association(_json_object(response))['properties']
-    if properties['registryId'].lower() != registry_id.lower():
+def acr_reservation_show_association(cmd, reservation_name, resource_group_name, registry):
+    path = _resource_path(cmd, reservation_name, resource_group_name)
+    if _REGISTRY_NAME.fullmatch(registry):
+        path += '/associations/' + registry
+    else:
+        path = _association_path(cmd, path, registry)
+    return _matching_association(_get(cmd, path), registry)
+
+
+def _matching_association(resource, registry, *, discover=False):
+    association = _public_association(resource)
+    registry_id = association['properties']['registryId']
+    if registry.lower() not in (registry_id.lower(), registry_id.rsplit('/', 1)[-1].lower()):
         if discover:
             return None
         raise AzureResponseError('The association references a different registry. Check the full registry ID.')
-    return properties['provisioningState']
+    return association
 
 
 def _associate(cmd, path, registry_id):
@@ -332,7 +343,7 @@ def _associate(cmd, path, registry_id):
     response = _request(cmd, 'PUT', url, {'properties': {'registryId': registry_id}})
     deadline = time.monotonic() + DEFAULT_TIMEOUT
     while True:
-        state = _association_state(response, registry_id)
+        state = _matching_association(_json_object(response), registry_id)['properties']['provisioningState']
         if state == 'Succeeded':
             return
         if state != 'Provisioning':
@@ -351,7 +362,7 @@ def _disassociate(cmd, path, registry_id, *, discover=False):
         if discover:
             return False
         raise
-    if _association_state(response, registry_id, discover=discover) is None:
+    if _matching_association(_json_object(response), registry_id, discover=discover) is None:
         return False
     response = _request(cmd, 'DELETE', url)
     if response.status_code == 204:
@@ -365,7 +376,8 @@ def _disassociate(cmd, path, registry_id, *, discover=False):
             response = _request(cmd, 'GET', url)
         except ResourceNotFoundError:
             return True
-        if _association_state(response, registry_id) != 'Deleting':
+        association = _matching_association(_json_object(response), registry_id)
+        if association['properties']['provisioningState'] != 'Deleting':
             raise AzureResponseError('The association is no longer deleting. Check the association before retrying.')
 
 
@@ -388,7 +400,7 @@ def change_registry_reservation(cmd, resource_group_name, registry_name, path):
 
 
 def _resolve_registry_id(cmd, registry):
-    if re.fullmatch(r'[a-zA-Z0-9]{5,50}', registry):
+    if _REGISTRY_NAME.fullmatch(registry):
         from ._utils import get_resource_id_by_registry_name
         return get_resource_id_by_registry_name(cmd.cli_ctx, registry)
     return registry

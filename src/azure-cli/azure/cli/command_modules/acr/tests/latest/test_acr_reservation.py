@@ -675,7 +675,7 @@ class ReservationCommandTests(unittest.TestCase):
 
     def test_acr_reservation_cli_help_loads_without_service_calls(self):
         for verb in ('create', 'show', 'list', 'update', 'delete', 'associate',
-                     'disassociate', 'list-associations', 'wait'):
+                     'disassociate', 'show-association', 'list-associations', 'wait'):
             with self.subTest(verb=verb):
                 output, calls = self._invoke([verb, '--help'], [])
                 self.assertIn('az acr reservation ' + verb, output)
@@ -739,6 +739,22 @@ class ReservationCommandTests(unittest.TestCase):
                 output, calls = self._invoke(arguments, responses)
                 self.assertEqual(calls[0].args[1], method)
                 self.assertNotIn('stampId', output)
+
+    def test_acr_reservation_cli_show_association(self):
+        item = association('Provisioning')
+        item['properties']['ledgerKey'] = 'private'
+        for flag, registry in (('-r', REGISTRY), ('--registry', REGISTRY_ID)):
+            with self.subTest(registry=registry):
+                output, calls = self._invoke(
+                    ['show-association', '-n', RESERVATION, '-g', RESOURCE_GROUP, flag, registry], [response(item)])
+                [(method, url)] = request_targets(calls)
+                self.assertEqual(method, 'GET')
+                self.assertTrue(url.endswith(versioned_path(ASSOCIATION_PATH)))
+                self.assertEqual(json.loads(output), dict(association('Provisioning'), resourceGroup=RESOURCE_GROUP))
+
+    def test_acr_reservation_cli_show_association_not_found(self):
+        args = ['show-association', '-n', RESERVATION, '-g', RESOURCE_GROUP, '-r', REGISTRY]
+        self._invoke(args, [http_error(404)], expected_exit=3)
 
     def test_acr_reservation_cli_associations(self):
         identity = ['-n', RESERVATION, '-g', RESOURCE_GROUP]

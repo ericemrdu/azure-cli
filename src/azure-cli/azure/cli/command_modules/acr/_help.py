@@ -1010,6 +1010,16 @@ examples:
     text: az acr reservation disassociate -n MyReservation -g MyResourceGroup --registry myregistry
 """
 
+helps['acr reservation show-association'] = """
+type: command
+short-summary: Show a registry's association with a capacity reservation.
+examples:
+  - name: Show an association by registry name.
+    text: az acr reservation show-association -n MyReservation -g MyResourceGroup -r myregistry
+  - name: Get the provisioning state of an association.
+    text: az acr reservation show-association -n MyReservation -g MyResourceGroup --registry myregistry --query properties.provisioningState -o tsv
+"""
+
 helps['acr reservation list-associations'] = """
 type: command
 short-summary: List registry associations for a capacity reservation.
